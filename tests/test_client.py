@@ -139,10 +139,10 @@ def test_validate_pdf_path_and_rules(server, client, tmp_path):
     f = tmp_path / "invoice.pdf"
     f.write_bytes(PDF)
     server.reply(body=VALID)
-    client.validate(f, rules="2026-11", store=True)
+    client.validate(f, rules="2026-12", store=True)
     assert hdr(server.last, "Content-Type") == "application/pdf"
     assert server.last.data == PDF
-    assert "store=true" in server.last.full_url and "rules=2026-11" in server.last.full_url
+    assert "store=true" in server.last.full_url and "rules=2026-12" in server.last.full_url
 
 
 def test_parse(server, client):
@@ -281,4 +281,289 @@ def test_bad_document_type(client):
 
 
 def test_version():
-    assert einvoiceengine.__version__ == "0.1.0"
+    assert einvoiceengine.__version__ == "0.1.1"
+
+
+# ARC-006: background jobs (HTTP 202) and safe retries
+
+JOB = {"id": "job_1", "object": "job", "type": "validate", "status": "queued", "createdAt": "2026-01-01T00:00:00Z", "statusUrl": "/v1/jobs/job_1"}
+
+
+def test_validate_waits_for_a_background_job(server, client):
+    server.reply(202, JOB)
+    server.reply(body={**JOB, "status": "running"})
+    server.reply(body={**JOB, "status": "succeeded", "result": VALID})
+    r = client.validate(XML)
+    assert r["valid"] is True and r["object"] == "validation"
+    assert [q.full_url.split("/v1/")[1] for q in server.requests] == ["invoices/validate?store=false", "jobs/job_1", "jobs/job_1"]
+
+
+def test_async_flag_returns_the_job(server, client):
+    server.reply(202, JOB)
+    assert client.validate(XML, async_=True)["object"] == "job"
+    assert len(server.requests) == 1
+
+
+def test_failed_job_raises_with_its_code(server, client):
+    server.reply(202, {**JOB, "type": "convert"})
+    server.reply(body={**JOB, "status": "failed", "error": "source_invalid", "result": {"error": {"code": "source_invalid", "message": "fix it"}}})
+    with pytest.raises(einvoiceengine.EInvoicingError) as e:
+        client.convert(XML, "cii")
+    assert e.value.code == "source_invalid" and e.value.message == "fix it"
+
+
+def test_job_timeout(server, client, monkeypatch):
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(einvoiceengine.client.time, "monotonic", lambda: float(next(clock)))
+    server.reply(202, JOB)
+    for _ in range(5):
+        server.reply(body=JOB)
+    with pytest.raises(einvoiceengine.JobTimeoutError) as e:
+        client.parse(XML, job_timeout=25)
+    assert e.value.job_id == "job_1" and e.value.code == "job_timeout"
+
+
+def test_post_without_key_is_not_repeated_after_5xx(server, client):
+    server.reply(502, {"error": {"code": "bad_gateway", "message": "x"}})
+    with pytest.raises(ServerError):
+        client.request("POST", "/v1/test-sets", json_body={"name": "a"})
+    assert len(server.requests) == 1
+    server.fail(urllib.error.URLError("reset"))
+    with pytest.raises(APIConnectionError):
+        client.request("POST", "/v1/test-sets", json_body={"name": "a"})
+    assert len(server.requests) == 2
+
+
+def test_post_with_key_or_safe_is_repeated(server, client):
+    server.reply(502, {"error": {"code": "bad_gateway", "message": "x"}})
+    server.reply(body={"id": "ts_1"})
+    client.request("POST", "/v1/test-sets", json_body={"name": "a"}, idempotency_key="k-1")
+    assert [hdr(r, "Idempotency-Key") for r in server.requests] == ["k-1", "k-1"]
+    server.fail(urllib.error.URLError("reset")).reply(body={"equal": True})
+    assert client.compare(XML, XML)["equal"] is True
+    server.reply(409, {"error": {"code": "idempotency_in_progress", "message": "busy"}}).reply(body=VALID)
+    assert client.validate(XML)["valid"]
+
+
+# 0.1.1: options and endpoints added after the SDK audit
+
+ID = "6f1d7c1e-0000-4000-8000-000000000001"
+
+
+def path(req):
+    return req.full_url.split("einvoiceengine.com", 1)[1]
+
+
+def test_validate_receipt_and_revocation_check(server, client):
+    server.reply(body={**VALID, "receipt": {"object": "validation_receipt"}})
+    r = client.validate(XML, receipt=True, revocation_check=False)
+    assert r["receipt"]["object"] == "validation_receipt"
+    assert path(server.last) == "/v1/invoices/validate?store=false&receipt=true&revocationCheck=false"
+
+
+def test_parse_and_convert_async_return_the_job(server, client):
+    server.reply(202, JOB).reply(202, JOB)
+    assert client.parse(XML, async_=True)["object"] == "job"
+    assert path(server.last) == "/v1/invoices/parse?store=false&async=true"
+    assert client.convert(XML, "cii", async_=True)["object"] == "job"
+    assert "async=true" in server.last.full_url and len(server.requests) == 2
+
+
+def test_convert_peppol_sends_json(server, client):
+    server.reply(body={"document": "<x/>", "target": {"format": "peppol-bis-billing"}, "validation": VALID})
+    peppol = {"buyerEndpoint": {"scheme": "0088", "value": "4000001000005"}}
+    client.convert(XML, "peppol-bis-billing", peppol=peppol)
+    req = server.last
+    assert hdr(req, "Content-Type") == "application/json" and hdr(req, "Idempotency-Key")
+    assert json.loads(req.data) == {"document": XML, "encoding": "utf8", "peppol": peppol}
+    assert path(req) == "/v1/invoices/convert?target=peppol-bis-billing&store=false"
+
+
+def test_generate_rules(server, client):
+    server.reply(body={"document": "<Invoice/>", "target": {}, "validation": VALID})
+    client.generate({"id": "RE-1"}, "xrechnung-ubl", rules="2026-12")
+    assert path(server.last) == "/v1/invoices/generate?target=xrechnung-ubl&rules=2026-12&store=false"
+
+
+def test_compare_policy(server, client):
+    server.reply(body={"equal": False, "reapproval": {"required": True}})
+    client.compare(XML, XML, policy={"mode": "risk", "minimumRisk": "HIGH"})
+    assert json.loads(server.last.data)["policy"] == {"mode": "risk", "minimumRisk": "HIGH"}
+    server.reply(body={"equal": True})
+    client.compare(XML, XML)
+    assert "policy" not in json.loads(server.last.data)
+
+
+def test_check_inbound_raw_and_json(server, client):
+    server.reply(body={"object": "inbound_check", "checks": []})
+    assert client.check_inbound(XML, remember=False)["object"] == "inbound_check"
+    req = server.last
+    assert path(req) == "/v1/invoices/inbound?remember=false"
+    assert req.data == XML.encode() and hdr(req, "Content-Type") == "application/xml" and hdr(req, "Idempotency-Key")
+
+    server.reply(body={"object": "inbound_check"})
+    client.check_inbound(PDF, store=True, tolerance={"percent": "2"}, supplier_report={"lang": "de", "share": True})
+    body = json.loads(server.last.data)
+    assert body["encoding"] == "base64" and base64.b64decode(body["document"]) == PDF
+    assert body["tolerance"] == {"percent": "2"} and body["supplierReport"] == {"lang": "de", "share": True}
+    assert path(server.last) == "/v1/invoices/inbound?store=true"
+
+
+def test_inbound_checks_read_delete_report(server, client):
+    server.reply(body={"object": "list", "data": []}).reply(body={"id": ID, "result": None}).reply(204, raw=b"").reply(body={"text": "..."})
+    client.list_inbound_checks(limit=5)
+    assert path(server.last) == "/v1/inbound-checks?limit=5"
+    assert client.get_inbound_check(ID)["result"] is None
+    assert server.last.get_method() == "GET" and path(server.last) == f"/v1/inbound-checks/{ID}"
+    assert client.delete_inbound_check(ID) is None
+    assert server.last.get_method() == "DELETE"
+    client.supplier_report(ID, lang="fr", share=True)
+    assert path(server.last) == f"/v1/inbound-checks/{ID}/supplier-report"
+    assert json.loads(server.last.data) == {"lang": "fr", "share": True}
+
+
+def test_fingerprint(server, client):
+    server.reply(body={"object": "invoice_fingerprint", "integrity": {"documentMatches": True}})
+    r = client.fingerprint(XML, expected_sha256="ab" * 32)
+    assert r["integrity"]["documentMatches"] is True
+    assert path(server.last) == "/v1/invoices/fingerprint"
+    assert json.loads(server.last.data) == {"document": XML, "encoding": "utf8", "expectedSha256": "ab" * 32}
+    assert hdr(server.last, "Idempotency-Key") is None
+
+
+def test_receipt_evidence_and_public_records(server, client):
+    for _ in range(4):
+        server.reply(body={"ok": True})
+    client.receipt(ID)
+    assert path(server.last) == f"/v1/invoices/{ID}/receipt"
+    client.evidence(ID)
+    assert path(server.last) == f"/v1/invoices/{ID}/evidence"
+    client.signing_keys()
+    assert server.last.get_method() == "GET" and path(server.last) == "/public/signing-keys"
+    assert hdr(server.last, "Authorization") is None
+    record = {"object": "validation_receipt", "signature": {"value": "x"}}
+    client.verify_record(record)
+    assert path(server.last) == "/public/evidence/verify" and json.loads(server.last.data) == record
+    assert hdr(server.last, "Authorization") is None
+
+
+def test_release_check(server, client):
+    server.reply(body={"object": "release_readiness", "ready": True})
+    assert client.release_check(XML, approval="a.b.c", destination="peppol", consume=True)["ready"] is True
+    req = server.last
+    assert path(req) == "/v1/invoices/release-check" and hdr(req, "Idempotency-Key")
+    assert json.loads(req.data) == {"document": XML, "encoding": "utf8", "approval": "a.b.c", "destination": "peppol", "consume": True}
+
+
+def test_verify_and_revoke_approval(server, client):
+    server.reply(body={"object": "approval_decision", "decision": "APPROVED", "allowed": True})
+    assert client.verify_approval("a.b.c", XML, action="release")["allowed"] is True
+    assert path(server.last) == "/v1/approvals/verify" and hdr(server.last, "Idempotency-Key")
+    assert json.loads(server.last.data) == {"document": XML, "encoding": "utf8", "approval": "a.b.c", "action": "release"}
+
+    server.reply(body={"decision": "DOCUMENT_MODIFIED", "allowed": False})
+    client.verify_approval("a.b.c", document_sha256="cd" * 32)
+    assert json.loads(server.last.data) == {"documentSha256": "cd" * 32, "approval": "a.b.c"}
+    with pytest.raises(ValueError):
+        client.verify_approval("a.b.c")
+
+    server.reply(body={"revoked": True})
+    client.revoke_approval(ID, "PO-7", reason="withdrawn")
+    assert path(server.last) == "/v1/approvals/revoke"
+    assert json.loads(server.last.data) == {"providerId": ID, "ref": "PO-7", "reason": "withdrawn"}
+    assert hdr(server.last, "Idempotency-Key") is None
+
+
+def test_invoices_monitoring_and_job_retry(server, client):
+    for _ in range(4):
+        server.reply(body={"object": "x"})
+    client.list_invoices(limit=10, status="invalid")
+    assert path(server.last) == "/v1/invoices?limit=10&status=invalid"
+    client.get_invoice(ID)
+    assert path(server.last) == f"/v1/invoices/{ID}"
+    client.monitoring(7)
+    assert path(server.last) == "/v1/monitoring?days=7"
+    client.retry_job("job/1")
+    assert server.last.get_method() == "POST" and path(server.last) == "/v1/jobs/job%2F1/retry"
+    assert server.last.data is None and hdr(server.last, "Idempotency-Key") is None
+
+
+def test_create_batch(server, client):
+    server.reply(202, {**JOB, "type": "batch"})
+    job = client.create_batch([XML, {"document": PDF, "filename": "b.pdf"}])
+    assert job["object"] == "job" and len(server.requests) == 1
+    body = json.loads(server.last.data)
+    assert path(server.last) == "/v1/batches" and hdr(server.last, "Idempotency-Key")
+    assert body["operation"] == "validate"
+    assert body["documents"][0] == {"document": XML, "encoding": "utf8"}
+    assert body["documents"][1]["encoding"] == "base64" and body["documents"][1]["filename"] == "b.pdf"
+
+
+def test_purchase_orders(server, client):
+    order = {"orderNumber": "PO-1", "currency": "EUR", "netAmount": "100.00", "lines": []}
+    server.reply(201, {**order, "created": True})
+    assert client.create_purchase_order(order, replace=True)["created"] is True
+    assert path(server.last) == "/v1/purchase-orders" and hdr(server.last, "Idempotency-Key")
+    assert json.loads(server.last.data) == {**order, "replace": True}
+    assert "replace" not in order
+
+    server.reply(body={"object": "list", "data": [], "total": 0}).reply(body={"imported": 2}).reply(body=order).reply(204, raw=b"")
+    client.list_purchase_orders(q="PO", status="open", limit=5)
+    assert path(server.last) == "/v1/purchase-orders?q=PO&status=open&limit=5"
+    client.import_purchase_orders("orderNumber,currency\nPO-2,EUR\n")
+    assert path(server.last) == "/v1/purchase-orders/import" and json.loads(server.last.data)["csv"].startswith("orderNumber")
+    client.get_purchase_order(ID)
+    assert path(server.last) == f"/v1/purchase-orders/{ID}"
+    assert client.delete_purchase_order(ID) is None and server.last.get_method() == "DELETE"
+
+
+def test_test_sets(server, client):
+    server.reply(body={"data": []}).reply(201, {"id": ID, "name": "Regression"}).reply(body={"id": ID, "documents": []}).reply(204, raw=b"")
+    client.list_test_sets()
+    assert server.last.get_method() == "GET" and path(server.last) == "/v1/test-sets"
+    client.create_test_set("Regression", "nightly")
+    assert json.loads(server.last.data) == {"name": "Regression", "description": "nightly"}
+    assert hdr(server.last, "Idempotency-Key") is None
+    client.get_test_set(ID)
+    assert path(server.last) == f"/v1/test-sets/{ID}"
+    client.delete_test_set(ID)
+    assert server.last.get_method() == "DELETE"
+
+    server.reply(201, {"added": 2}).reply(201, {"added": 3})
+    client.add_test_set_documents(ID, [{"filename": "a.xml", "document": XML, "expected": "valid"}, {"filename": "b.pdf", "document": PDF, "expected": ["BR-DE-15"]}])
+    docs = json.loads(server.last.data)["documents"]
+    assert docs[0] == {"filename": "a.xml", "expected": "valid", "document": XML, "encoding": "utf8"}
+    assert docs[1]["encoding"] == "base64" and docs[1]["expected"] == ["BR-DE-15"]
+    client.generate_test_set_documents(ID, "xrechnung-ubl", ["valid-minimal"])
+    assert json.loads(server.last.data) == {"generate": {"target": "xrechnung-ubl", "cases": ["valid-minimal"]}}
+    assert path(server.last) == f"/v1/test-sets/{ID}/documents"
+
+    server.reply(body={"id": "d1"}).reply(204, raw=b"").reply(body={"updated": 1})
+    client.set_test_set_expectation(ID, "d1", None)
+    assert server.last.get_method() == "PATCH" and json.loads(server.last.data) == {"expected": None}
+    assert path(server.last) == f"/v1/test-sets/{ID}/documents/d1"
+    client.remove_test_set_document(ID, "d1")
+    assert server.last.get_method() == "DELETE"
+    client.accept_test_set_results(ID, run_id="r1", document_ids=["d1"])
+    assert path(server.last) == f"/v1/test-sets/{ID}/expectations/accept"
+    assert json.loads(server.last.data) == {"runId": "r1", "documentIds": ["d1"]}
+
+
+def test_test_set_runs(server, client):
+    server.reply(201, {"id": "r1", "passed": True})
+    assert client.run_test_set(ID, rules="2026-12", compare_rules="2027-02")["passed"] is True
+    assert path(server.last) == f"/v1/test-sets/{ID}/runs" and hdr(server.last, "Idempotency-Key")
+    assert json.loads(server.last.data) == {"rules": "2026-12", "compareRules": "2027-02"}
+
+    server.reply(201, {"id": "r2", "passed": False})
+    client.run_test_set(ID)
+    assert json.loads(server.last.data) == {} and hdr(server.last, "Content-Type") == "application/json"
+
+    server.reply(body={"data": []}).reply(body={"id": "r1", "results": []})
+    client.list_test_set_runs(ID, limit=3)
+    assert path(server.last) == f"/v1/test-sets/{ID}/runs?limit=3"
+    client.get_test_set_run(ID, "r1")
+    assert path(server.last) == f"/v1/test-sets/{ID}/runs/r1"
+    server.reply(raw=b"# Run r1\n", headers={"Content-Type": "text/markdown; charset=utf-8"})
+    assert client.test_set_run_markdown(ID, "r1") == "# Run r1\n"
+    assert path(server.last) == f"/v1/test-sets/{ID}/runs/r1?format=markdown"

@@ -78,6 +78,14 @@ class ServerError(EInvoicingError):
     """5xx: the service failed or is temporarily unavailable; raised after retries."""
 
 
+class JobTimeoutError(EInvoicingError):
+    """A background job did not finish in time; poll ``job_id`` later with ``get_job``."""
+
+    def __init__(self, job_id: str, timeout: float) -> None:
+        super().__init__(f"Job {job_id} did not finish within {timeout:g} s; poll it with get_job({job_id!r}).", code="job_timeout", details={"jobId": job_id})
+        self.job_id = job_id
+
+
 _BY_STATUS: Dict[int, Type[EInvoicingError]] = {
     400: InvalidRequestError,
     401: AuthenticationError,

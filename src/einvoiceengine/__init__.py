@@ -1,6 +1,6 @@
-"""Python client for the E-Invoicing API (https://einvoiceengine.com)."""
+"""Python client for EInvoiceEngine (https://einvoiceengine.com)."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from .client import DEFAULT_BASE_URL, Document, EInvoicing, document_bytes  # noqa: E402
 from .errors import (  # noqa: E402
@@ -9,6 +9,7 @@ from .errors import (  # noqa: E402
     ConflictError,
     EInvoicingError,
     InvalidRequestError,
+    JobTimeoutError,
     NotFoundError,
     PayloadTooLargeError,
     PermissionDeniedError,
@@ -28,6 +29,7 @@ __all__ = [
     "AuthenticationError",
     "ConflictError",
     "InvalidRequestError",
+    "JobTimeoutError",
     "NotFoundError",
     "PayloadTooLargeError",
     "PermissionDeniedError",

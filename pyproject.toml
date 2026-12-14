@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "einvoiceengine"
-version = "0.1.0"
-description = "Python client for the E-Invoicing API: validate, parse, convert, create and repair EN 16931, XRechnung, Peppol, ZUGFeRD / Factur-X, Facturae and KSeF invoices"
+version = "0.1.1"
+description = "Python client for EInvoiceEngine: validate, parse, convert, create and repair EN 16931, XRechnung, Peppol, ZUGFeRD / Factur-X, Facturae and KSeF invoices"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
